@@ -12,7 +12,7 @@ OUTPUT_DIR = f"outputs/{EXPERIMENT_NAME}_{MODEL_TYPE}"  # 动态生成，确保�
 
 # 3. 硬件与环境配置
 DEVICE = 0 if torch.cuda.is_available() else 'cpu'
-PRECISION = "FP16"  # 'bf16' / 'fp16' / 'fp32'
+PRECISION = "bf16"  # 'bf16' / 'fp16' / 'fp32'
 DIST_STRATEGY = "single_card"  # 'single_card' / 'ddp' / 'dp'
 NUM_WORKERS = 8  # DataLoader workers
 
@@ -41,7 +41,7 @@ SCHEDULER_PARAMS = {
     "eta_min": 1e-6
 }
 TRAINING_PARAMS = {
-    'BATCH_SIZE': 4,  # 测试用小批次，完整训练可设32
+    'BATCH_SIZE': 32,  
     'EPOCHS': 50,
     'LEARNING_RATE': 1e-4,
     'GRAD_CLIP_THRESH': 1.0,
