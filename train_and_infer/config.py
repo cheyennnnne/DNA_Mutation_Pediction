@@ -1,4 +1,4 @@
-# config.py: 中央配置文件
+# config.py: 中央配置文件 
 
 import torch
 

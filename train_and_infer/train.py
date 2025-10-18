@@ -49,6 +49,7 @@ if torch.cuda.is_available() and DEVICE == 'cuda':
 else:
     print("[GPU NOT USED] Training on CPU.")
 
+
 # 初始化损失记录
 train_losses = []
 val_losses = []
