@@ -7,7 +7,7 @@ EXPERIMENT_NAME = "ResNet_Task1"
 MODEL_TYPE = "ResNet"  # 或 'Mamba', 'BERT'
 
 # 2. 路径管理
-BASE_DATA_DIR = "/root/autodl-tmp/dataset"  # 从文档<定义在 config.py 中的数据根目录>，调整为本地
+BASE_DATA_DIR = "/root/autodl-tmp"  # 从文档<定义在 config.py 中的数据根目录>，调整为本地
 OUTPUT_DIR = f"outputs/{EXPERIMENT_NAME}_{MODEL_TYPE}"  # 动态生成，确保隔离
 
 # 3. 硬件与环境配置
