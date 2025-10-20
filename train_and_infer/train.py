@@ -4,15 +4,15 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch import amp as torch_amp
-from torch.nn.functional import mse_loss
+from torch.cuda.amp import GradScaler, autocast
+from torch.nn.functional import mse_loss  # 修正语法
 from torch.utils.data import IterableDataset, DataLoader  # 修改为 IterableDataset
 import numpy as np
-import matplotlib.pyplot as plt
 import os  # 添加 os 导入以创建目录
 from config import *
 from dataset import DNADataset
 from model.cnn_model import ResNetDNA
-from utils.utils import save_checkpoint, log_metrics  # 导入 utils 函数
+from utils.utils import save_checkpoint, log_metrics, plot_losses  # 导入 utils 函数（新增 plot_losses）
 
 # 动态实例化模型
 if MODEL_TYPE == "ResNet":
@@ -32,93 +32,118 @@ elif _sched_type == 'plateau':
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, **_sched_params)
 else:
     raise ValueError(f"Unsupported scheduler type: {_sched_type}")
-scaler = torch_amp.GradScaler('cuda')
+scaler = GradScaler()
 print("------------Load Configuration Successed-----------------", flush=True)
 
 # 数据加载（支持NPZ，默认use_npz=True）
 print("------------Start reading datas-----------------", flush=True)
 train_dataset = DNADataset(mode='train', augmentation=True, use_npz=True)
 val_dataset = DNADataset(mode='test', augmentation=False, use_npz=True)
-if len(train_dataset.discovered) == 0:  # 粗略检查（IterableDataset 无len）
+if len(train_dataset.discovered) == 0:
     raise RuntimeError("Empty training dataset. Please check BASE_DATA_DIR and files.")
-train_loader = DataLoader(train_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=NUM_WORKERS)  
+train_loader = DataLoader(train_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=NUM_WORKERS)
 val_loader = DataLoader(val_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=NUM_WORKERS)
 print("------------Load Data Successed-----------------", flush=True)
 
 # GPU 启动提示
 if torch.cuda.is_available() and DEVICE == 'cuda':
-    print(f"[GPU READY] Using CUDA device: {torch.cuda.get_device_name(torch.cuda.current_device())}", flush=True)
+    print(f"[GPU READY] Using CUDA device: {torch.cuda.get_device_name(torch.cuda.current_device())}")
 else:
-    print("[GPU NOT USED] Training on CPU.", flush=True)
+    print("[GPU NOT USED] Training on CPU.")
 
-# 初始化损失记录
+# 创建输出目录
+os.makedirs(f"{OUTPUT_DIR}/saved_models", exist_ok=True)
+
+# 训练
+print("------------Start Training Model-----------------", flush=True)
 train_losses = []
 val_losses = []
-
-# 确保保存目录存在
-os.makedirs(os.path.join(OUTPUT_DIR, "saved_models"), exist_ok=True)
-print(f"Created directory: {os.path.join(OUTPUT_DIR, 'saved_models')}", flush=True)
-
-print("------------Start Training Model-----------------", flush=True)
 best_pearson = -float('inf')
+best_epoch = -1
 patience_counter = 0
 
 for epoch in range(TRAINING_PARAMS['EPOCHS']):
+    print(f"Epoch {epoch}:")
     model.train()
-    train_loss = 0
-    batch_count = 0
+    train_loss = 0.0
+    num_train_samples = 0
+
     for batch in train_loader:
         with torch_amp.autocast(device_type='cuda', enabled=PRECISION in ['bf16', 'fp16'], dtype=torch.float16 if PRECISION=='fp16' else torch.bfloat16 if PRECISION=='bf16' else torch.float32):
             inputs = batch['input_modality_A'].to(DEVICE)
-            num_inputs = batch['input_modality_B'].to(DEVICE)  # 传入数值特征
+            num_inputs = batch['input_modality_B'].to(DEVICE)
             targets = batch['target'].to(DEVICE)
-            preds = model(inputs, x_num=num_inputs)  # 修改调用
-            loss = mse_loss(preds.view(-1), targets.view(-1))  # 用 view(-1) 统一为 [batch]
+            preds = model(inputs, x_num=num_inputs).squeeze()
+            loss = mse_loss(preds, targets)
+
         scaler.scale(loss).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), TRAINING_PARAMS['GRAD_CLIP_THRESH'])
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad()
-        train_loss += loss.item()
-        batch_count += 1
 
-    # 计算平均训练损失
-    avg_train_loss = train_loss / batch_count if batch_count > 0 else 0
+        train_loss += loss.item() * targets.size(0)
+        num_train_samples += targets.size(0)
+
+    avg_train_loss = train_loss / num_train_samples
     train_losses.append(avg_train_loss)
 
     # 验证
     model.eval()
-    val_preds_list, val_targets_list = [], []  # 用 list 存储 tolist() 结果
-    val_loss = 0
-    val_batch_count = 0
+    val_loss = 0.0
+    num_val_samples = 0
+    val_preds_list = []
+    val_targets_list = []
+
     with torch.no_grad():
         for batch in val_loader:
             inputs = batch['input_modality_A'].to(DEVICE)
             num_inputs = batch['input_modality_B'].to(DEVICE)
             targets = batch['target'].to(DEVICE)
-            preds = model(inputs, x_num=num_inputs)
-            val_loss += mse_loss(preds.view(-1), targets.view(-1)).item()
-            val_preds_list.append(preds.squeeze().cpu().tolist())
-            val_targets_list.append(targets.squeeze().cpu().tolist())
-            val_batch_count += 1
+            preds = model(inputs, x_num=num_inputs).squeeze()
 
-    # 展平 list 为 np.array
-    val_preds = np.array([item for sublist in val_preds_list for item in sublist])
-    val_targets = np.array([item for sublist in val_targets_list for item in sublist])
+            val_loss += mse_loss(preds, targets, reduction='sum').item()
+            num_val_samples += targets.size(0)
 
-    avg_val_loss = val_loss / val_batch_count if val_batch_count > 0 else 0
+            val_preds_list.append(preds.cpu().numpy())
+            val_targets_list.append(targets.cpu().numpy())
+
+    avg_val_loss = val_loss / num_val_samples
     val_losses.append(avg_val_loss)
-    val_pearson = float(np.corrcoef(val_preds, val_targets)[0, 1]) if val_preds.size > 1 else 0
 
-    # 日志
-    print(f"Epoch {epoch}: Train loss {avg_train_loss}, Val MSE {avg_val_loss}, Val Pearson {val_pearson}", flush=True)
+    # 计算 val_pearson
+    if num_val_samples > 1:
+        try:
+            val_preds = np.concatenate(val_preds_list)
+            val_targets = np.concatenate(val_targets_list)
+            val_pearson = np.corrcoef(val_preds, val_targets)[0, 1]
+            if np.isnan(val_pearson):
+                print("警告：val_pearson 为 NaN，设为 0.0", flush=True)
+                val_pearson = 0.0
+        except Exception as e:
+            print(f"警告：计算 val_pearson 失败 ({str(e)})，设为 0.0", flush=True)
+            val_pearson = 0.0
+    else:
+        print("警告：验证集样本不足 (size <= 1)，val_pearson 设为 0.0", flush=True)
+        val_pearson = 0.0
 
-    # 使用 log_metrics 记录指标
-    log_metrics(epoch, avg_train_loss, avg_val_loss, val_pearson, log_dir=OUTPUT_DIR)
+    # 调试：检查 val_preds_list 和 val_pearson
+    print(f"调试：val_preds_list 长度: {len(val_preds_list)}, 样本形状: {[x.shape for x in val_preds_list[:5]]}", flush=True)
+    print(f"调试：val_pearson 类型: {type(val_pearson)}, 值: {val_pearson}", flush=True)
+
+    # 日志：动态显示当前训练状况
+    print(f"当前训练状况：Epoch {epoch}: Train loss {avg_train_loss:.4f}, Val MSE {avg_val_loss:.4f}, Val Pearson {val_pearson:.4f}", flush=True)
+
+    # 打印当前最好结果和轮号
+    print(f"当前最好结果: Pearson = {best_pearson:.4f}, (在 epoch {best_epoch} 达到)", flush=True)
+
+    # 使用 log_metrics 记录指标，确保标量
+    log_metrics(epoch, avg_train_loss, avg_val_loss, val_pearson)
 
     # 早停
     if val_pearson > best_pearson:
         best_pearson = val_pearson
+        best_epoch = epoch
         save_checkpoint(model, optimizer, scheduler, epoch, best_pearson, f"{OUTPUT_DIR}/saved_models/best_model_epoch_{epoch}.pth")
         print(f"Saved best model at epoch {epoch} to {OUTPUT_DIR}/saved_models/best_model_epoch_{epoch}.pth", flush=True)
         patience_counter = 0
@@ -138,17 +163,7 @@ for epoch in range(TRAINING_PARAMS['EPOCHS']):
     else:
         scheduler.step()
 
-# 绘制损失曲线
-plt.figure(figsize=(10, 5))
-plt.plot(range(len(train_losses)), train_losses, label='Train Loss', color='blue')
-plt.plot(range(len(val_losses)), val_losses, label='Validation Loss', color='orange')
-plt.xlabel('Epoch')
-plt.ylabel('MSE Loss')
-plt.title('Training and Validation Loss')
-plt.legend()
-plt.grid(True)
-plt.savefig(f"{OUTPUT_DIR}/loss_plot.png")
-plt.close()
-print(f"Loss plot saved to {OUTPUT_DIR}/loss_plot.png", flush=True)
+# 绘制损失曲线（调用 utils 中的函数）
+plot_losses(train_losses, val_losses)
 
 print("------------Training Completed-----------------", flush=True)

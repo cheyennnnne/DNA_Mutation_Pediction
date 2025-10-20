@@ -1,5 +1,6 @@
 # cnn_model.py: ResNet模型
 
+import torch
 import torch.nn as nn
 
 class BasicBlock(nn.Module):

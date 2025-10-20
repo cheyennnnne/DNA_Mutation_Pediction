@@ -1,8 +1,15 @@
 # utils.py: 通用工具
 
 import torch
-import pandas as pd
-from ..config import OUTPUT_DIR
+import csv  # 新增导入 csv
+import os
+from config import OUTPUT_DIR
+import numpy as np  # 用于类型检查
+
+# 新增：强制使用Agg backend，避免服务器环境渲染问题
+import matplotlib
+matplotlib.use('Agg')  # 在import pyplot前设置
+import matplotlib.pyplot as plt
 
 def save_checkpoint(model, optimizer, scheduler, epoch, score, path):
     torch.save({
@@ -14,10 +21,64 @@ def save_checkpoint(model, optimizer, scheduler, epoch, score, path):
     }, path)
 
 def log_metrics(epoch, train_loss, val_mse, val_pearson):
-    df = pd.DataFrame({
-        'epoch': [epoch],
-        'train_loss': [train_loss],
-        'val_mse': [val_mse],
-        'val_pearson': [val_pearson]
-    })
-    df.to_csv(f"{OUTPUT_DIR}/logs/training_log.csv", mode='a', index=False)
+    # 强制转为纯 Python 类型
+    epoch = int(epoch) if epoch is not None else 0
+    train_loss = float(train_loss) if train_loss is not None else 0.0
+    val_mse = float(val_mse) if val_mse is not None else 0.0
+    val_pearson = float(val_pearson) if val_pearson is not None else 0.0
+    
+    # 如果是 numpy 类型，额外处理
+    if isinstance(train_loss, np.number):
+        train_loss = train_loss.item()
+    if isinstance(val_mse, np.number):
+        val_mse = val_mse.item()
+    if isinstance(val_pearson, np.number):
+        val_pearson = val_pearson.item()
+    
+    # 调试打印（运行后可注释）
+    print(f"调试 log_metrics: epoch 类型={type(epoch)}, 值={epoch}")
+    print(f"调试 log_metrics: train_loss 类型={type(train_loss)}, 值={train_loss}")
+    print(f"调试 log_metrics: val_mse 类型={type(val_mse)}, 值={val_mse}")
+    print(f"调试 log_metrics: val_pearson 类型={type(val_pearson)}, 值={val_pearson}")
+    
+    # 确保日志目录存在
+    os.makedirs(f"{OUTPUT_DIR}/logs", exist_ok=True)
+    log_path = f"{OUTPUT_DIR}/logs/training_log.csv"
+    
+    # 用 csv 模块直接写入（避免 pandas bug）
+    header = ['epoch', 'train_loss', 'val_mse', 'val_pearson']
+    row = [epoch, train_loss, val_mse, val_pearson]
+    if not os.path.exists(log_path):
+        with open(log_path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
+    with open(log_path, 'a', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(row)
+
+def plot_losses(train_losses, val_losses, output_dir=OUTPUT_DIR):
+    """
+    绘制并保存训练和验证损失曲线。
+    :param train_losses: 训练损失列表
+    :param val_losses: 验证损失列表
+    :param output_dir: 输出目录（默认从 config 导入）
+    """
+    if len(train_losses) == 0:
+        print("警告：损失列表为空，无法绘制曲线。", flush=True)
+        return
+
+    plt.figure(figsize=(10, 5))
+    plt.plot(np.arange(len(train_losses)), np.array(train_losses), label='Train Loss', color='blue')
+    plt.plot(np.arange(len(val_losses)), np.array(val_losses), label='Validation Loss', color='orange')
+    plt.xlabel('Epoch')
+    plt.ylabel('MSE Loss')
+    plt.title('Training and Validation Loss')
+    plt.legend()
+    plt.grid(True)
+    
+    # 确保输出目录存在
+    os.makedirs(output_dir, exist_ok=True)
+    save_path = f"{output_dir}/loss_plot.png"
+    plt.savefig(save_path)
+    plt.close()
+    print(f"Loss plot saved to {save_path}", flush=True)

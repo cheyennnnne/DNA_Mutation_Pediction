@@ -1,6 +1,7 @@
 # config.py: 中央配置文件 
 
 import torch
+import torch.nn as nn
 
 # 1. 实验与模型选择器
 EXPERIMENT_NAME = "ResNet_Task1"
@@ -8,13 +9,13 @@ MODEL_TYPE = "ResNet"  # 或 'Mamba', 'BERT'
 
 # 2. 路径管理
 BASE_DATA_DIR = "/root/autodl-tmp"  # 从文档<定义在 config.py 中的数据根目录>，调整为本地
-OUTPUT_DIR = f"outputs/{EXPERIMENT_NAME}_{MODEL_TYPE}"  # 动态生成，确保隔离
+OUTPUT_DIR = f"/root/outputs/{EXPERIMENT_NAME}_{MODEL_TYPE}_2"  # 动态生成，确保隔离
 
 # 3. 硬件与环境配置
 DEVICE = 0 if torch.cuda.is_available() else 'cpu'
 PRECISION = "bf16"  # 'bf16' / 'fp16' / 'fp32'
 DIST_STRATEGY = "single_card"  # 'single_card' / 'ddp' / 'dp'
-NUM_WORKERS = 8  # DataLoader workers
+NUM_WORKERS = 4  # DataLoader workers
 
 # 4. 通用模型超参数
 D_MODEL = 512
@@ -47,6 +48,6 @@ TRAINING_PARAMS = {
     'GRAD_CLIP_THRESH': 1.0,
 }
 EARLY_STOPPING_PARAMS = {
-    "patience": 5,
+    "patience": 10,
     "monitor_metric": "val_pearson"
 }
