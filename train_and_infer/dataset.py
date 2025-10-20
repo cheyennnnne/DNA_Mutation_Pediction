@@ -2,19 +2,18 @@
 
 import torch
 import pandas as pd
-import numpy as np  # 显式导入 numpy
+import numpy as np
 from torch.utils.data import Dataset, DataLoader, IterableDataset
 from config import BASE_DATA_DIR, NUM_WORKERS
 import os
 import glob
 import warnings
-from tqdm import tqdm  # 用于进度显示
+from tqdm import tqdm
 
-# 检查 NumPy 版本，警告可能的兼容性问题
 if not (np.__version__.startswith('1.26') or np.__version__.startswith('1.23')):
     warnings.warn(f"NumPy version {np.__version__} detected. PyTorch 2.1.0 and TensorFlow 2.16.1 recommend NumPy 1.26.x or 1.23.x for compatibility.")
 
-class DNADataset(Dataset):  # 改为 Dataset，支持 len
+class DNADataset(Dataset):
     def __init__(self, mode='train', augmentation=False, use_npz=True, npz_dir='/root/autodl-tmp/converted_data'):
         assert mode in ("train", "test"), f"Unsupported mode: {mode}"
         search_dir = os.path.join(npz_dir, mode) if use_npz else os.path.join(BASE_DATA_DIR, "tfrecords", mode)
@@ -23,13 +22,12 @@ class DNADataset(Dataset):  # 改为 Dataset，支持 len
             raise FileNotFoundError(f"No files found under: {search_dir}.")
         self.use_npz = use_npz
         self.augmentation = augmentation
-        self.ds = []  # 转为 list 支持 len
-        for file_path in tqdm(self.discovered, desc="Loading NPZ files"):  # 使用 tqdm 替换 print 调试
+        self.ds = []
+        for file_path in tqdm(self.discovered, desc="Loading NPZ files"):
             if self.use_npz:
                 loaded = np.load(file_path, allow_pickle=True)
-                self.ds.extend(loaded['data'])  # 假设 NPZ 中有 'data' 键为样本列表
+                self.ds.extend(loaded['data'])
             else:
-                # TFRecord 逻辑（保留但默认不使用）
                 for sample in SNVTFRecordDatasetTF([file_path]):
                     self.ds.append(sample)
 
@@ -42,17 +40,16 @@ class DNADataset(Dataset):  # 改为 Dataset，支持 len
         x_alt = torch.tensor(sample['x_alt'], dtype=torch.float32)
         target = torch.tensor(float(sample['z']), dtype=torch.float32)
 
-        # 预处理: 处理center-1偏移
         x_ref = torch.roll(x_ref, shifts=1, dims=0)
         x_alt = torch.roll(x_alt, shifts=1, dims=0)
 
-        # 融合: concat成 (20480, 8)
-        input_modality = torch.cat([x_ref, x_alt], dim=1)
+        diff = (x_alt - x_ref) / 4.0
+        input_modality = torch.cat([x_ref[:5120], x_alt[:5120], diff[:5120]], dim=1)  # 裁剪到5120
+        input_modality = (input_modality - input_modality.min()) / (input_modality.max() - input_modality.min() + 1e-8)
 
-        # 数据增强
-        if self.augmentation and torch.rand(1) > 0.5:
+        if self.augmentation and torch.rand(1) > 0.8:
             input_modality = torch.flip(input_modality, dims=[0])
-            input_modality[:, [0, 3, 1, 2]] = input_modality[:, [3, 0, 2, 1]]  # A<->T, C<->G
+            input_modality[:, [0, 3, 1, 2, 4, 7, 5, 6, 8, 11, 9, 10]] = input_modality[:, [3, 0, 2, 1, 7, 4, 6, 5, 11, 8, 10, 9]]
 
         return {
             "input_modality_A": input_modality,
@@ -61,7 +58,6 @@ class DNADataset(Dataset):  # 改为 Dataset，支持 len
             "metadata_id": str(sample['gene_id'])
         }
 
-# 辅助函数
 def load_gene_info():
     return pd.read_csv(f"{BASE_DATA_DIR}/annotation/gene_info.tsv", sep="\t", dtype=str)
 
