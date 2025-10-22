@@ -14,6 +14,8 @@ from dataset import DNADataset
 from model.cnn_model import ResNetDNA
 from utils.utils import save_checkpoint, log_metrics, plot_losses  # 导入 utils 函数（新增 plot_losses）
 
+import matplotlib.pyplot as plt  # 添加导入用于散点图
+
 # 动态实例化模型
 if MODEL_TYPE == "ResNet":
     model = ResNetDNA(CNN_PARAMS)
@@ -69,17 +71,18 @@ for epoch in range(TRAINING_PARAMS['EPOCHS']):
     num_train_samples = 0
 
     for batch in train_loader:
-        with torch_amp.autocast(device_type='cuda', enabled=PRECISION in ['bf16', 'fp16'], dtype=torch.float16 if PRECISION=='fp16' else torch.bfloat16 if PRECISION=='bf16' else torch.float32):
-            inputs = batch['input_modality_A'].to(DEVICE)
-            num_inputs = batch['input_modality_B'].to(DEVICE)
-            targets = batch['target'].to(DEVICE)
-            preds = model(inputs, x_num=num_inputs).squeeze()
-            loss = mse_loss(preds, targets)
+        inputs = batch['input_modality_A'].to(DEVICE)
+        num_inputs = batch['input_modality_B'].to(DEVICE)
+        targets = batch['target'].to(DEVICE)
+        # 新增: 归一化 z 值 (Z-Score)
+        targets = (targets - targets.mean()) / (targets.std() + 1e-8)
+        preds = model(inputs, x_num=num_inputs).squeeze()
+        loss = mse_loss(preds, targets)  # 保持 MSE 损失
 
-        scaler.scale(loss).backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), TRAINING_PARAMS['GRAD_CLIP_THRESH'])
-        scaler.step(optimizer)
-        scaler.update()
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), TRAINING_PARAMS['GRAD_CLIP_THRESH'])
+        print(f"Gradient norm: {grad_norm}")
+        optimizer.step()
         optimizer.zero_grad()
 
         train_loss += loss.item() * targets.size(0)
@@ -100,6 +103,8 @@ for epoch in range(TRAINING_PARAMS['EPOCHS']):
             inputs = batch['input_modality_A'].to(DEVICE)
             num_inputs = batch['input_modality_B'].to(DEVICE)
             targets = batch['target'].to(DEVICE)
+            # 新增: 归一化 z 值 (Z-Score)
+            targets = (targets - targets.mean()) / (targets.std() + 1e-8)
             preds = model(inputs, x_num=num_inputs).squeeze()
 
             val_loss += mse_loss(preds, targets, reduction='sum').item()
@@ -126,6 +131,13 @@ for epoch in range(TRAINING_PARAMS['EPOCHS']):
     else:
         print("警告：验证集样本不足 (size <= 1)，val_pearson 设为 0.0", flush=True)
         val_pearson = 0.0
+
+    # 添加z统计（验证集）
+    all_val_z = np.concatenate(val_targets_list)
+    print(f"Val z mean: {np.mean(all_val_z):.4f}, var: {np.var(all_val_z):.4f}", flush=True)
+
+    # 新增: 打印 preds min/max
+    print(f"Val preds min: {val_preds.min()}, max: {val_preds.max()}", flush=True)
 
     # 调试：检查 val_preds_list 和 val_pearson
     print(f"调试：val_preds_list 长度: {len(val_preds_list)}, 样本形状: {[x.shape for x in val_preds_list[:5]]}", flush=True)
@@ -165,5 +177,14 @@ for epoch in range(TRAINING_PARAMS['EPOCHS']):
 
 # 绘制损失曲线（调用 utils 中的函数）
 plot_losses(train_losses, val_losses)
+
+# 添加散点图（在验证后）
+plt.figure()
+plt.scatter(val_targets, val_preds)
+plt.xlabel('True Targets')
+plt.ylabel('Predicted Values')
+plt.title(f'Preds vs Targets at Epoch {epoch}')
+plt.savefig(f"{OUTPUT_DIR}/scatter_epoch_{epoch}.png")
+plt.close()
 
 print("------------Training Completed-----------------", flush=True)

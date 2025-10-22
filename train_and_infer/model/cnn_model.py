@@ -25,7 +25,9 @@ class ResNetDNA(nn.Module):
             nn.Conv1d(params['in_channels'], 64, kernel_size=7, stride=2, padding=3),
             nn.BatchNorm1d(64),
             nn.ReLU(),
-            *[BasicBlock(64 if i == 0 else params['out_channels'][i], params['out_channels'][i]) for i in range(len(params['out_channels']))]
+            *[BasicBlock(64 if i == 0 else params['out_channels'][i % len(params['out_channels'])], 
+                        params['out_channels'][i % len(params['out_channels'])]) 
+              for i in range(params['num_blocks'])]  # 使用num_blocks=18，重复out_channels
         )
         # 数值编码器: MLP
         self.numerical_encoder = nn.Linear(1, 64)  # 如 tss_dist
@@ -39,8 +41,8 @@ class ResNetDNA(nn.Module):
         self.dropout = nn.Dropout(0.1)
 
     def forward(self, x_seq, x_num=None):
-        # x_seq: (batch, length=20480, channels=8)
-        x_seq = x_seq.permute(0, 2, 1)  # 转置为 (batch, channels=8, length=20480)
+        # x_seq: (batch, length=20480, channels=12)  # 修改为12，因为添加diff
+        x_seq = x_seq.permute(0, 2, 1)  # 转置为 (batch, channels=12, length=20480)
         out_seq = self.sequence_encoder(x_seq)
         out_seq = self.pool(out_seq).squeeze(-1)  # (batch, 64)
 

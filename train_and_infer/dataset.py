@@ -46,17 +46,26 @@ class DNADataset(Dataset):  # 改为 Dataset，支持 len
         x_ref = torch.roll(x_ref, shifts=1, dims=0)
         x_alt = torch.roll(x_alt, shifts=1, dims=0)
 
-        # 融合: concat成 (20480, 8)
-        input_modality = torch.cat([x_ref, x_alt], dim=1)
+        # 添加diff通道
+        diff = x_alt - x_ref  # (20480, 4)
+
+        # 融合: concat成 (20480, 12)
+        input_modality = torch.cat([x_ref, x_alt, diff], dim=1)
 
         # 数据增强
-        if self.augmentation and torch.rand(1) > 0.5:
+        if self.augmentation and torch.rand(1) > 0.8:  # 降低概率到>0.8
             input_modality = torch.flip(input_modality, dims=[0])
-            input_modality[:, [0, 3, 1, 2]] = input_modality[:, [3, 0, 2, 1]]  # A<->T, C<->G
+            input_modality[:, [0, 3, 1, 2, 4, 7, 5, 6, 8, 11, 9, 10]] = input_modality[:, [3, 0, 2, 1, 7, 4, 6, 5, 11, 8, 10, 9]]  # 调整为12通道：A<->T, C<->G for ref/alt/diff
+
+        # 新增: 归一化 tss_dist
+        tss_dist = float(sample['tss_dist'])
+        # 假设范围 -100000 到 100000；运行统计脚本后替换实际 min/max
+        tss_dist_norm = (tss_dist + 500.0) / 1000.0  # 映射到 [0,1]
+        input_modality_B = torch.tensor([tss_dist_norm], dtype=torch.float32)
 
         return {
             "input_modality_A": input_modality,
-            "input_modality_B": torch.tensor([float(sample['tss_dist'])], dtype=torch.float32),
+            "input_modality_B": input_modality_B,
             "target": target,
             "metadata_id": str(sample['gene_id'])
         }

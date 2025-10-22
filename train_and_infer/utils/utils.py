@@ -82,3 +82,13 @@ def plot_losses(train_losses, val_losses, output_dir=OUTPUT_DIR):
     plt.savefig(save_path)
     plt.close()
     print(f"Loss plot saved to {save_path}", flush=True)
+
+def print_preds (val_targets, val_preds, epoch):
+    # 添加散点图（在验证后）
+    plt.figure()
+    plt.scatter(val_targets, val_preds)
+    plt.xlabel('True Targets')
+    plt.ylabel('Predicted Values')
+    plt.title(f'Preds vs Targets at Epoch {epoch}')
+    plt.savefig(f"{OUTPUT_DIR}/scatter_epoch_{epoch}.png")
+    plt.close()
