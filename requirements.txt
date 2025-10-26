@@ -1,6 +1,7 @@
 # 项目依赖，从DNAProjectPrompt.md的技术栈和环境要求提取
-torch>=2.1.0
-numpy==1.24.4
+torch =2.7.0
+numpy==1.26.4
 pandas>=2.0.0
 tensorflow==2.16.1  # 用于TFRecord读取，无需GPU版
 # 可选: scipy（若你需要其它统计函数）。Pearson已改用NumPy实现，无需SciPy
+

@@ -1,6 +1,7 @@
 # utils.py: 通用工具
 
 import torch
+import torch.nn as nn
 import csv  # 新增导入 csv
 import os
 from config import OUTPUT_DIR
@@ -92,3 +93,34 @@ def print_preds (val_targets, val_preds, epoch):
     plt.title(f'Preds vs Targets at Epoch {epoch}')
     plt.savefig(f"{OUTPUT_DIR}/scatter_epoch_{epoch}.png")
     plt.close()
+
+# 新增并修正：注册梯度钩子函数（用于监控梯度统计）
+def register_gradient_hooks(model, gradient_stats):
+    """
+    为模型的每个模块注册完整的 backward 钩子，统计梯度（grad_output）。
+    :param model: 要监控的模型
+    :param gradient_stats: dict，用于存储每个层的梯度统计（key: 层名）
+    :return: list of hooks（用于后续移除）
+    """
+    hooks = []
+    for name, module in model.named_modules():
+        if isinstance(module, (nn.Conv1d, nn.Linear, nn.LayerNorm)):  # 只监控常见层，可扩展
+            def hook_fn(module, grad_input, grad_output):
+                if name not in gradient_stats:
+                    gradient_stats[name] = {'norm': [], 'mean': [], 'std': [], 'max': [], 'min': []}
+                
+                # 通常统计 grad_output[0]（如果有多个，取第一个）
+                if grad_output and grad_output[0] is not None:
+                    grad = grad_output[0].detach().cpu()
+                    stats = gradient_stats[name]
+                    stats['norm'].append(grad.norm().item())
+                    stats['mean'].append(grad.mean().item())
+                    stats['std'].append(grad.std().item())
+                    stats['max'].append(grad.max().item())
+                    stats['min'].append(grad.min().item())
+            
+            # 使用 register_full_backward_hook 以避免警告
+            hook = module.register_full_backward_hook(hook_fn)
+            hooks.append(hook)
+    
+    return hooks

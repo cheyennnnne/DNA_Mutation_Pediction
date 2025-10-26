@@ -3,7 +3,6 @@
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch import amp as torch_amp
 from torch.cuda.amp import GradScaler, autocast
 from torch.nn.functional import mse_loss
 from torch.utils.data import IterableDataset, DataLoader
@@ -11,19 +10,27 @@ import numpy as np
 import os
 from config import *
 from dataset import DNADataset
-from model.cnn_model import ResNetDNA
-from utils.utils import save_checkpoint, log_metrics, plot_losses  # 导入 utils 函数（新增 plot_losses）
+from model.linear_transformer_model import LinearTransformerDNA  # 修改：导入新模型
+from utils.utils import save_checkpoint, log_metrics, plot_losses, register_gradient_hooks  # 假设utils存在
 
-import matplotlib.pyplot as plt  # 添加导入用于散点图
+import matplotlib.pyplot as plt  # 画图
 
-if MODEL_TYPE == "ResNet":
-    model = ResNetDNA(CNN_PARAMS)
+# 添加导入用于梯度记录
+import torch.nn.utils as nn_utils
+
+# 清空缓存
+torch.cuda.empty_cache()
+
+# 动态实例化模型（修改：支持LinearTransformer）
+if MODEL_TYPE == "LinearTransformer":
+    model = LinearTransformerDNA(CNN_PARAMS, TRANSFORMER_PARAMS)
     print("------------Load Model Successed-----------------", flush=True)
 else:
     raise ValueError("Unsupported model type")
 
 model.to(DEVICE)
-optimizer = optim.RMSprop(model.parameters(), lr=OPTIMIZER_PARAMS["lr"], weight_decay=OPTIMIZER_PARAMS["weight_decay"], momentum=0.95, alpha=0.999)
+optimizer = optim.Adam(model.parameters(), **OPTIMIZER_PARAMS)
+# 调度器
 _sched_params = dict(SCHEDULER_PARAMS)
 _sched_type = _sched_params.pop('type', 'cosine').lower()
 if _sched_type == 'cosine':
@@ -32,137 +39,155 @@ elif _sched_type == 'plateau':
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, **_sched_params)
 else:
     raise ValueError(f"Unsupported scheduler type: {_sched_type}")
-scaler = GradScaler()
+scaler = GradScaler(enabled=(PRECISION in ("fp16", "bf16") and torch.cuda.is_available()))
 print("------------Load Configuration Successed-----------------", flush=True)
 
+# 数据加载（保留NPZ）
 print("------------Start reading datas-----------------", flush=True)
 train_dataset = DNADataset(mode='train', augmentation=True, use_npz=True)
 val_dataset = DNADataset(mode='test', augmentation=False, use_npz=True)
 if len(train_dataset.discovered) == 0:
-    raise RuntimeError("Empty training dataset. Please check BASE_DATA_DIR and files.")
-train_loader = DataLoader(train_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=0, drop_last=True)
-val_loader = DataLoader(val_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=0, drop_last=True)
+    raise RuntimeError("Empty training dataset.")
+
+# Z-Score标准化（保留）
+print("Calculating Z-Score statistics from training set...")
+all_train_z = np.array([s['z'] for s in train_dataset.ds])
+z_mean = np.mean(all_train_z)
+z_std = np.std(all_train_z)
+print(f"Computed z-stats: mean={z_mean:.4f}, std={z_std:.4f}", flush=True)
+train_dataset.set_z_stats(z_mean, z_std)
+val_dataset.set_z_stats(z_mean, z_std)
+
+train_loader = DataLoader(train_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=NUM_WORKERS)
+val_loader = DataLoader(val_dataset, batch_size=TRAINING_PARAMS['BATCH_SIZE'], num_workers=NUM_WORKERS)
 print("------------Load Data Successed-----------------", flush=True)
 
-if torch.cuda.is_available() and DEVICE == 'cuda':
-    print(f"[GPU READY] Using CUDA device: {torch.cuda.get_device_name(torch.cuda.current_device())}")
+# GPU提示（匹配RTX 4090D）
+if torch.cuda.is_available() and DEVICE == 0:
+    print(f"[GPU READY] Using CUDA device: {torch.cuda.get_device_name(DEVICE)}")
 else:
     print("[GPU NOT USED] Training on CPU.")
 
 os.makedirs(f"{OUTPUT_DIR}/saved_models", exist_ok=True)
-print("------------Start Training Model-----------------", flush=True)
-train_losses = []
-val_losses = []
-best_pearson = -float('inf')
-best_epoch = -1
-patience_counter = 0
 
-for epoch in range(TRAINING_PARAMS['EPOCHS']):
-    print(f"Epoch {epoch}:")
+# 训练（保留梯度钩子、早停、画图等）
+print("------------Start Training Model-----------------", flush=True)
+amp_dtype = torch.bfloat16 if PRECISION == "bf16" else torch.float16 if PRECISION == "fp16" else torch.float32
+use_amp = PRECISION in ("fp16", "bf16") and torch.cuda.is_available()
+
+train_losses, val_losses = [], []
+best_pearson = -1.0
+best_epoch = 0
+patience_counter = 0
+gradient_stats = {}
+gradient_logs = []
+hooks = register_gradient_hooks(model, gradient_stats)  # 保留梯度钩子
+
+for epoch in range(1, TRAINING_PARAMS['EPOCHS'] + 1):
+    print(f'Eopch {epoch}:')
     model.train()
     train_loss = 0.0
     num_train_samples = 0
-
-    all_train_z = []
+    
     for batch in train_loader:
-        inputs = batch['input_modality_A'].to(DEVICE)
-        num_inputs = batch['input_modality_B'].to(DEVICE)
-        targets = batch['target'].to(DEVICE)
-        # 新增: 归一化 z 值 (Z-Score)
-        targets = (targets - targets.mean()) / (targets.std() + 1e-8)
-        preds = model(inputs, x_num=num_inputs).squeeze()
-        loss = mse_loss(preds, targets)  # 保持 MSE 损失
-
-        loss.backward()
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), TRAINING_PARAMS['GRAD_CLIP_THRESH'])
-        print(f"Gradient norm: {grad_norm}")
-        optimizer.step()
+        with autocast(enabled=use_amp, dtype=amp_dtype):
+            ref_inputs = batch['input_ref'].to(DEVICE)
+            diff_inputs = batch['input_diff'].to(DEVICE)
+            num_inputs = batch['input_modality_B'].to(DEVICE)
+            targets = batch['target'].to(DEVICE)
+            preds = model(ref_inputs, diff_inputs, num_inputs)  # 修改forward：分开输入
+            loss = mse_loss(preds.squeeze(), targets)
+        
+        scaler.scale(loss).backward()
+        nn_utils.clip_grad_norm_(model.parameters(), TRAINING_PARAMS['GRAD_CLIP_THRESH'])
+        scaler.step(optimizer)
+        scaler.update()
         optimizer.zero_grad()
-
+        
         train_loss += loss.item() * targets.size(0)
         num_train_samples += targets.size(0)
-        print(f"Batch input shape: {inputs.shape}, min: {inputs.min()}, max: {inputs.max()}")
-
+    
     avg_train_loss = train_loss / num_train_samples
     train_losses.append(avg_train_loss)
-    print(f"Train z mean: {np.mean(all_train_z):.4f}, var: {np.var(all_train_z):.4f}")
-
+    
+    # 验证（保留Pearson计算）
     model.eval()
     val_loss = 0.0
     num_val_samples = 0
-    val_preds_list = []
-    val_targets_list = []
-
+    val_preds_list, val_targets_list = [], []
+    
     with torch.no_grad():
         for batch in val_loader:
-            inputs = batch['input_modality_A'].to(DEVICE)
-            num_inputs = batch['input_modality_B'].to(DEVICE)
-            targets = batch['target'].to(DEVICE)
-            # 新增: 归一化 z 值 (Z-Score)
-            targets = (targets - targets.mean()) / (targets.std() + 1e-8)
-            preds = model(inputs, x_num=num_inputs).squeeze()
-            val_loss += mse_loss(preds, targets, reduction='sum').item()
+            with autocast(enabled=use_amp, dtype=amp_dtype):
+                ref_inputs = batch['input_ref'].to(DEVICE)
+                diff_inputs = batch['input_diff'].to(DEVICE)
+                num_inputs = batch['input_modality_B'].to(DEVICE)
+                targets = batch['target'].to(DEVICE)
+                preds = model(ref_inputs, diff_inputs, num_inputs)
+                loss = mse_loss(preds.squeeze(), targets)
+            
+            val_loss += loss.item() * targets.size(0)
             num_val_samples += targets.size(0)
             val_preds_list.append(preds.cpu().numpy())
             val_targets_list.append(targets.cpu().numpy())
-
+    
     avg_val_loss = val_loss / num_val_samples
     val_losses.append(avg_val_loss)
-
-    if num_val_samples > 1:
-        try:
-            val_preds = np.concatenate(val_preds_list)
-            val_targets = np.concatenate(val_targets_list)
-            val_pearson = np.corrcoef(val_preds, val_targets)[0, 1]
-            if np.isnan(val_pearson):
-                print("警告：val_pearson 为 NaN，设为 0.0")
-                val_pearson = 0.0
-        except Exception as e:
-            print(f"警告：计算 val_pearson 失败 ({str(e)})，设为 0.0")
-            val_pearson = 0.0
+    
+    # Pearson（生物：评估预测z与真实z的相关性，>0.9表示高准确）
+    val_preds = np.concatenate(val_preds_list).flatten()
+    val_targets = np.concatenate(val_targets_list).flatten()
+    if np.std(val_preds) > 1e-8 and np.std(val_targets) > 1e-8:
+        val_pearson = np.corrcoef(val_preds, val_targets)[0, 1]
     else:
-        print("警告：验证集样本不足，val_pearson 设为 0.0")
         val_pearson = 0.0
-
-    # 添加z统计（验证集）
-    all_val_z = np.concatenate(val_targets_list)
-    print(f"Val z mean: {np.mean(all_val_z):.4f}, var: {np.var(all_val_z):.4f}", flush=True)
-
-    # 新增: 打印 preds min/max
-    print(f"Val preds min: {val_preds.min()}, max: {val_preds.max()}", flush=True)
-
-    # 调试：检查 val_preds_list 和 val_pearson
-    print(f"调试：val_preds_list 长度: {len(val_preds_list)}, 样本形状: {[x.shape for x in val_preds_list[:5]]}", flush=True)
-    print(f"调试：val_pearson 类型: {type(val_pearson)}, 值: {val_pearson}", flush=True)
-
-    print(f"Epoch {epoch}: Train loss {avg_train_loss:.4f}, Val MSE {avg_val_loss:.4f}, Val Pearson {val_pearson:.4f}")
-    print(f"Best Pearson: {best_pearson:.4f} at epoch {best_epoch}")
-
+    
+    print(f"Epoch {epoch}: Train loss {avg_train_loss:.4f}, Val MSE {avg_val_loss:.4f}, Val Pearson {val_pearson:.4f}", flush=True)
+    
     log_metrics(epoch, avg_train_loss, avg_val_loss, val_pearson)
-
-    if val_pearson > best_pearson:
+    
+    # 梯度日志（保留）
+    gradient_logs.append({
+        'epoch': epoch,
+        'gradient_stats': {layer: stats.copy() for layer, stats in gradient_stats.items()}
+    })
+    gradient_stats.clear()
+    
+    # 早停（保留）
+    if val_pearson > best_pearson + 0.001:
         best_pearson = val_pearson
         best_epoch = epoch
         save_checkpoint(model, optimizer, scheduler, epoch, best_pearson, f"{OUTPUT_DIR}/saved_models/best_model_epoch_{epoch}.pth")
-        print(f"Saved best model at epoch {epoch}")
         patience_counter = 0
     else:
         patience_counter += 1
         if patience_counter >= EARLY_STOPPING_PARAMS['patience']:
-            print(f"Early stopping at epoch {epoch}")
+            print(f"Early stopping at epoch {epoch}", flush=True)
             break
-
+    
+    # 保存最新
     save_checkpoint(model, optimizer, scheduler, epoch, best_pearson, f"{OUTPUT_DIR}/saved_models/latest_checkpoint.pth")
-    print(f"Saved latest checkpoint at epoch {epoch}")
-
+    
+    # 调度器
     if _sched_type == 'plateau':
-        scheduler.step(avg_val_loss)
+        scheduler.step(-val_pearson)
     else:
         scheduler.step()
 
+# 移除钩子并保存梯度txt（保留）
+for h in hooks:
+    h.remove()
+with open(f"{OUTPUT_DIR}/gradient_changes.txt", 'w') as f:
+    f.write("Epoch\tLayer\tNorm\tMean\tStd\tMax\tMin\n")
+    for log in gradient_logs:
+        epoch = log['epoch']
+        for layer, stats in log['gradient_stats'].items():
+            f.write(f"{epoch}\t{layer}\t{stats.get('norm', 0.0):.4f}\t{stats.get('mean', 0.0):.4f}\t{stats.get('std', 0.0):.4f}\t{stats.get('max', 0.0):.4f}\t{stats.get('min', 0.0):.4f}\n")
+
+# 绘制损失曲线（保留）
 plot_losses(train_losses, val_losses)
 
-# 添加散点图（在验证后）
+# 散点图（保留）
 plt.figure()
 plt.scatter(val_targets, val_preds)
 plt.xlabel('True Targets')
@@ -171,4 +196,4 @@ plt.title(f'Preds vs Targets at Epoch {epoch}')
 plt.savefig(f"{OUTPUT_DIR}/scatter_epoch_{epoch}.png")
 plt.close()
 
-print("------------Training Completed-----------------")
+print("------------Training Completed-----------------", flush=True)
