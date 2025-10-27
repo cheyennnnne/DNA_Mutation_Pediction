@@ -10,8 +10,8 @@ import numpy as np
 import os
 from config import *
 from dataset import DNADataset
-from model.linear_transformer_model import LinearTransformerDNA  # 修改：导入新模型
-from utils.utils import save_checkpoint, log_metrics, plot_losses, register_gradient_hooks  # 假设utils存在
+from model.linear_transformer_model import PureLinearTransformerDNA  # 修改：导入新模型
+from utils.utils import save_checkpoint, log_metrics, plot_losses, register_gradient_hooks  
 
 import matplotlib.pyplot as plt  # 画图
 
@@ -21,9 +21,9 @@ import torch.nn.utils as nn_utils
 # 清空缓存
 torch.cuda.empty_cache()
 
-# 动态实例化模型（修改：支持LinearTransformer）
-if MODEL_TYPE == "LinearTransformer":
-    model = LinearTransformerDNA(CNN_PARAMS, TRANSFORMER_PARAMS)
+# 动态实例化模型（修改：支持PureLinearTransformer）
+if MODEL_TYPE == "PureLinearTransformer":
+    model = PureLinearTransformerDNA(TRANSFORMER_PARAMS, PATCH_PARAMS)  # 新模型，传入PATCH_PARAMS
     print("------------Load Model Successed-----------------", flush=True)
 else:
     raise ValueError("Unsupported model type")
@@ -84,26 +84,24 @@ gradient_logs = []
 hooks = register_gradient_hooks(model, gradient_stats)  # 保留梯度钩子
 
 for epoch in range(1, TRAINING_PARAMS['EPOCHS'] + 1):
-    print(f'Eopch {epoch}:')
+    print(f'Epoch {epoch}:')  # 修正拼写
     model.train()
     train_loss = 0.0
     num_train_samples = 0
     
     for batch in train_loader:
-        with autocast(enabled=use_amp, dtype=amp_dtype):
+        with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):  # 现代化autocast
             ref_inputs = batch['input_ref'].to(DEVICE)
             diff_inputs = batch['input_diff'].to(DEVICE)
             num_inputs = batch['input_modality_B'].to(DEVICE)
             targets = batch['target'].to(DEVICE)
-            preds = model(ref_inputs, diff_inputs, num_inputs)  # 修改forward：分开输入
+            preds = model(ref_inputs, diff_inputs, num_inputs)
             loss = mse_loss(preds.squeeze(), targets)
         
         scaler.scale(loss).backward()
-        nn_utils.clip_grad_norm_(model.parameters(), TRAINING_PARAMS['GRAD_CLIP_THRESH'])
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad()
-        
         train_loss += loss.item() * targets.size(0)
         num_train_samples += targets.size(0)
     
@@ -118,7 +116,7 @@ for epoch in range(1, TRAINING_PARAMS['EPOCHS'] + 1):
     
     with torch.no_grad():
         for batch in val_loader:
-            with autocast(enabled=use_amp, dtype=amp_dtype):
+            with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):
                 ref_inputs = batch['input_ref'].to(DEVICE)
                 diff_inputs = batch['input_diff'].to(DEVICE)
                 num_inputs = batch['input_modality_B'].to(DEVICE)
@@ -128,8 +126,9 @@ for epoch in range(1, TRAINING_PARAMS['EPOCHS'] + 1):
             
             val_loss += loss.item() * targets.size(0)
             num_val_samples += targets.size(0)
-            val_preds_list.append(preds.cpu().numpy())
-            val_targets_list.append(targets.cpu().numpy())
+            # 转换为 float32 再转 NumPy，避免 bfloat16 错误
+            val_preds_list.append(preds.float().cpu().numpy())
+            val_targets_list.append(targets.float().cpu().numpy())
     
     avg_val_loss = val_loss / num_val_samples
     val_losses.append(avg_val_loss)

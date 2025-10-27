@@ -1,4 +1,4 @@
-# linear_transformer_model.py: CNN + Linear Transformer模型
+# linear_transformer_model.py: Pure Linear Transformer模型（去除CNN）
 
 import torch
 import torch.nn as nn
@@ -10,7 +10,7 @@ class LinearAttention(nn.Module):
         super().__init__()
         self.num_heads = num_heads
         self.d_head = d_model // num_heads
-        self.rff_dim = rff_dim  # 注意：这里用 rff_dim 而非 rff (代码中是 rff_dim)
+        self.rff_dim = rff_dim
         self.scale = self.d_head ** -0.5
         
         # 查询、键、值投影
@@ -71,60 +71,38 @@ class LinearTransformerBlock(nn.Module):
         return x
 
 class PositionalEncoding(nn.Module):
-    """SinCos位置编码"""
-    def __init__(self, d_model, max_len=1000):
+    """标准SinCos位置编码"""
+    def __init__(self, d_model, max_len=5000):
         super().__init__()
         pe = torch.zeros(max_len, d_model)
         position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
         div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-torch.log(torch.tensor(10000.0)) / d_model))
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        self.register_buffer('pe', pe.unsqueeze(0))
+        pe = pe.unsqueeze(0)  # (1, max_len, d_model)
+        self.register_buffer('pe', pe)
 
     def forward(self, x):
-        return x + self.pe[:, :x.size(1)]
+        return x + self.pe[:, :x.size(1), :]
 
-class LinearTransformerDNA(nn.Module):
-    def __init__(self, cnn_params, transformer_params):
+class PureLinearTransformerDNA(nn.Module):
+    def __init__(self, transformer_params, patch_params):
         super().__init__()
-        ref_ch = cnn_params['ref_channels']  # 4
-        diff_ch = cnn_params['diff_channels']  # 5
-        out_chs = cnn_params['out_channels']  # [256,512,768]
-        ks = cnn_params['kernel_sizes']
-        strides = cnn_params['strides']
-        
-        # ref分支CNN：提取上下文特征
-        self.ref_encoder = nn.Sequential(
-            nn.Conv1d(ref_ch, out_chs[0], kernel_size=ks[0], stride=strides[0], padding=ks[0]//2),
-            nn.BatchNorm1d(out_chs[0]),
-            nn.GELU(),
-            nn.Conv1d(out_chs[0], out_chs[1], kernel_size=ks[1], stride=strides[1], padding=ks[1]//2),
-            nn.BatchNorm1d(out_chs[1]),
-            nn.GELU(),
-            nn.Conv1d(out_chs[1], out_chs[2]//2, kernel_size=ks[2], stride=strides[2], padding=ks[2]//2),
-            nn.BatchNorm1d(out_chs[2]//2),
-            nn.GELU()
-        )
-        
-        # diff分支CNN：提取差异信号
-        self.diff_encoder = nn.Sequential(
-            nn.Conv1d(diff_ch, out_chs[0], kernel_size=ks[0], stride=strides[0], padding=ks[0]//2),
-            nn.BatchNorm1d(out_chs[0]),
-            nn.GELU(),
-            nn.Conv1d(out_chs[0], out_chs[1], kernel_size=ks[1], stride=strides[1], padding=ks[1]//2),
-            nn.BatchNorm1d(out_chs[1]),
-            nn.GELU(),
-            nn.Conv1d(out_chs[1], out_chs[2]//2, kernel_size=ks[2], stride=strides[2], padding=ks[2]//2),
-            nn.BatchNorm1d(out_chs[2]//2),
-            nn.GELU()
-        )
+        self.patch_size = patch_params['patch_size']
+        self.ref_in_dim = patch_params['ref_in_dim']  # 4
+        self.diff_in_dim = patch_params['diff_in_dim']  # 5
         
         d_model = transformer_params['d_model']  # 768
-        self.pos_embed = PositionalEncoding(d_model)
+        
+        # Patch Embedding for ref and diff
+        self.ref_patch_embed = nn.Linear(self.ref_in_dim * self.patch_size, d_model)
+        self.diff_patch_embed = nn.Linear(self.diff_in_dim * self.patch_size, d_model)
+        
+        self.pos_embed = PositionalEncoding(2 * d_model)  # 修改：匹配cat后的2*d_model=1536
         
         self.transformer_blocks = nn.ModuleList([
             LinearTransformerBlock(
-                d_model, 
+                2 * d_model,  # 因为 cat ref and diff embed -> 2*d_model
                 transformer_params['num_heads'], 
                 transformer_params['ffn_hidden'], 
                 transformer_params['dropout'], 
@@ -134,8 +112,8 @@ class LinearTransformerDNA(nn.Module):
         
         self.numerical_encoder = nn.Linear(1, 64)
         
-        # 融合：avg + max + num（强调差异：cat ref和diff）
-        fusion_dim = 2 * d_model + 64
+        # 融合：avg + max + num（cat ref和diff后维度为2*d_model，pool后4*d_model + 64）
+        fusion_dim = 4 * d_model + 64
         self.fusion = nn.Linear(fusion_dim, 512)
         self.task_head = nn.Sequential(
             nn.Dropout(0.1),
@@ -144,34 +122,38 @@ class LinearTransformerDNA(nn.Module):
             nn.Linear(256, 1)
         )
         
-        # 初始化（临时修复：用relu增益，兼容当前环境）
+        # 初始化（用relu增益，兼容当前环境）
         for m in self.modules():
-            if isinstance(m, nn.Conv1d) or isinstance(m, nn.Linear):
+            if isinstance(m, nn.Linear):
                 init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')  # 修改为relu
                 if m.bias is not None:
                     init.constant_(m.bias, 0.1)
 
     def forward(self, x_ref, x_diff, x_num=None):
-        x_ref = x_ref.permute(0, 2, 1)  # (B,4,20480)
-        out_ref = self.ref_encoder(x_ref)  # (B,384,~320) d_model//2=384
+        B, L, _ = x_ref.shape  # (B, 20480, 4)
+        assert L % self.patch_size == 0, "Sequence length must be divisible by patch_size"
+        N = L // self.patch_size  # e.g., 20480 / 64 = 320
         
-        x_diff = x_diff.permute(0, 2, 1)  # (B,5,20480)
-
-        out_diff = self.diff_encoder(x_diff)  # (B,384,~320)
+        # Patch embedding for ref
+        x_ref = x_ref.view(B, N, self.patch_size * self.ref_in_dim)  # (B, N, patch_size*4)
+        ref_embed = self.ref_patch_embed(x_ref)  # (B, N, d_model)
         
-        # 融合分支：cat ref和diff (B,768,~320)
-        out = torch.cat([out_ref, out_diff], dim=1)  # 通道cat，强调差异
-        out = out.permute(0, 2, 1)  # (B,L,768)
+        # Patch embedding for diff
+        x_diff = x_diff.view(B, N, self.patch_size * self.diff_in_dim)  # (B, N, patch_size*5)
+        diff_embed = self.diff_patch_embed(x_diff)  # (B, N, d_model)
+        
+        # 融合分支：cat ref和diff (B, N, 2*d_model)
+        out = torch.cat([ref_embed, diff_embed], dim=-1)  # 强调差异
         out = self.pos_embed(out)
         
         for block in self.transformer_blocks:
             out = block(out)
         
-        out_avg = out.mean(dim=1)  # (B,768)
-        out_max = out.max(dim=1)[0]  # (B,768)
-        out_seq = torch.cat([out_avg, out_max], dim=1)  # (B,1536)
+        out_avg = out.mean(dim=1)  # (B, 2*d_model)
+        out_max = out.max(dim=1)[0]  # (B, 2*d_model)
+        out_seq = torch.cat([out_avg, out_max], dim=1)  # (B, 4*d_model)
         
         out_num = self.numerical_encoder(x_num) if x_num is not None else torch.zeros_like(out_seq[:, :64])
-        fused = torch.cat([out_seq, out_num], dim=1)  # (B,1600)
+        fused = torch.cat([out_seq, out_num], dim=1)  # (B, 4*d_model + 64)
         fused = nn.GELU()(self.fusion(fused))
         return self.task_head(fused)
