@@ -14,9 +14,9 @@ pip install -r requirements.txt
 下载自http://aisccc.cn/database/data-details?id=203，放置在data/。
 
 ## 运行
-conda activate DNAProject  #虚拟环境\n
-python train_and_infer/train.py  # 训练\n
-python train_and_infer/inference.py  # 推理\n
+conda activate DNAProject  #虚拟环境<br>
+python train_and_infer/train.py  # 训练<br>
+python train_and_infer/inference.py  # 推理<br>
 
 ## 目录结构
 
